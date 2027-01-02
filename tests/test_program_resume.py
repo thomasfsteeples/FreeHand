@@ -1,3 +1,4 @@
+# not Bend: upstream Freehand uses pytest for terminal protocol tests.
 """Tests for OSC 7577 Program Resume Protocol (rev 0.6)."""
 from __future__ import annotations
 
@@ -148,6 +149,45 @@ def test_unrepresentable_update_clears_previous_record():
     assert frames[1].clear is True
 
 
+@pytest.mark.parametrize('arg, folder', [('bad\udcff', 'ok'), ('ok', 'bad\udcff')])
+def test_surrogate_update_clears_stale_record_and_recovers(tmp_path, arg, folder):
+    tty = FakeTtyIO()
+    res = program_resume.ProgramResume(SPEC_SAMPLE, stream=tty)
+    argv = ['freehand', '--resume', 's1']
+    assert res.report(argv, cwd=tmp_path)
+    assert not res.report([*argv, '--model', arg], cwd=tmp_path / folder)
+    assert not res.refresh()
+    assert res.report(argv, cwd=tmp_path)
+    frames = [parse_osc7577(f, SPEC_SAMPLE) for f in osc7577_frames(tty.getvalue())]
+    assert [(f.argv, f.clear) for f in frames] == [(argv, False), (None, True), (argv, False)]
+
+
+def test_invalid_terminal_token_is_discarded(monkeypatch):
+    for invalid in ("x" * 21, "x" * 65, SPEC_SAMPLE + "!", SPEC_SAMPLE + "\udcff"):
+        if invalid.isascii():
+            monkeypatch.setenv("OSC7577_TOKEN", invalid)
+            assert program_resume.capture_token() is None
+            assert "OSC7577_TOKEN" not in os.environ
+        assert program_resume.format_report(["freehand"], invalid) is None
+        assert program_resume.format_clear(invalid) is None
+    assert program_resume.format_clear("x" * 64) is not None
+
+
+def test_failed_refresh_does_not_break_interactive_output(monkeypatch):
+    tty = FakeTtyIO()
+    res = program_resume.ProgramResume(SPEC_SAMPLE, stream=tty)
+    assert res.report(["freehand"])
+
+    def busy(_text):
+        raise RuntimeError("reentrant call inside buffered writer")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(tty, "write", busy)
+        assert not res.refresh()
+    assert res.refresh()
+    assert res.clear()
+
+
 def test_token_capture_security_and_non_tty_silence(monkeypatch):
     monkeypatch.setenv("OSC7577_TOKEN", SPEC_SAMPLE)
     assert program_resume.capture_token() == SPEC_SAMPLE
@@ -247,6 +287,22 @@ def test_resume_argv_preserves_unsaved_model_and_effort_overrides(tmp_path):
         ["freehand", "--resume", d_new.name, "--model", "gpt-6-astra", "--effort", "medium"],
         ["freehand", "--resume", d_new.name, "--effort", "medium"],
     ]
+
+
+def test_initial_report_error_is_not_masked_by_signal_cleanup(tmp_path, monkeypatch):
+    session.save_setting("theme", "dark")
+    d = session.create(tmp_path, interactive=True, overrides={"auth": "none"})
+    with create_pipe_input() as inp:
+        output = Vt100_Output(FakeTtyIO(), lambda: Size(24, 80))
+        app = ui.Interactive(d, tmp_path, console=Console(file=io.StringIO(), width=100),
+                             pt_input=inp, pt_output=output, resume_token=SPEC_SAMPLE)
+
+        def fail(*, force):
+            raise RuntimeError("initial report failed")
+
+        monkeypatch.setattr(app, "report_resume", fail)
+        with pytest.raises(RuntimeError, match="initial report failed"):
+            app.run()
 
 
 def test_interactive_session_switches_normal_exit_crash_and_terminal_loss(tmp_path, monkeypatch):
@@ -408,7 +464,8 @@ def test_pty_osc7577_lifecycle_token_isolation_switches_sigcont_and_clear(tmp_pa
 
         # Interactive ! shell command must not inherit OSC7577_TOKEN either.
         term.send(f"!!printf '%s' \"${{OSC7577_TOKEN:-unset}}\" > {shell_out}\r")
-        wait_until(lambda: shell_out.exists(), timeout=10.0, what="interactive shell output")
+        # The file exists before the shell exits. Wait for the UI to render the result before typing /fork.
+        term.wait_for(" ! printf")
         assert shell_out.read_text(encoding="utf-8") == "unset"
 
         # /fork updates resume report to the forked session ID.

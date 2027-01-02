@@ -38,6 +38,25 @@ def test_settings_must_be_a_json_object(isolated_home, capsys):
     assert "must hold a JSON object" in capsys.readouterr().err
 
 
+def test_settings_read_retries_a_windows_sharing_violation(isolated_home, monkeypatch):
+    session.write_settings({"theme": "dark"})
+    path = session.settings_path()
+    read = Path.read_text
+    blocked = True
+
+    def read_text(self, *args, **kwargs):
+        nonlocal blocked
+        if self == path and blocked:
+            blocked = False
+            raise PermissionError("sharing violation")
+        return read(self, *args, **kwargs)
+
+    monkeypatch.setattr(session.osutil, "WINDOWS", True)
+    monkeypatch.setattr(Path, "read_text", read_text)
+    assert session.read_settings() == {"theme": "dark"}
+    assert not blocked
+
+
 def test_a_setting_is_saved_next_to_the_others(isolated_home):
     session.save_setting("model", "gpt-6-astra")
     session.save_setting("theme", "light")
@@ -475,3 +494,125 @@ def test_signing_in_over_ssh_says_how_the_browser_gets_back_and_opens_none(monke
     monkeypatch.delenv("SSH_CONNECTION")
     monkeypatch.delenv("SSH_TTY", raising=False)
     assert cli.remote_sign_in() is None or "container" in cli.remote_sign_in()
+
+
+@pytest.mark.parametrize("args", [["-p", "-"], ["--resume", "no-such-session", "-p", "hi"],
+                                  ["--fork", "--resume", "missing", "-p", "hi"]])
+def test_json_without_a_session_still_has_one_result(args, monkeypatch, capsys):
+    monkeypatch.setattr(sys, "stdin", io.StringIO(""))
+    assert cli.main([*args, "--json"]) == 2
+    output = capsys.readouterr()
+    assert output.err.strip()
+    code = "session_not_found" if "--resume" in args else "empty_task"
+    assert json.loads(output.out) == {"type": "result", "status": "error", "summary": output.err.strip(),
+                                      "error_code": code}
+
+
+def test_ambiguous_resume_never_starts_a_new_session(capsys):
+    for name in ("example-1", "example-2"):
+        (session.sessions_dir() / name).mkdir(parents=True)
+    assert cli.main(["--resume", "example", "-p", "test", "--json"]) == 2
+    assert json.loads(capsys.readouterr().out)["error_code"] == "session_not_unique"
+    assert len(list(session.sessions_dir().iterdir())) == 2
+
+
+@pytest.mark.parametrize("args, error", [
+    (["--resume", "missing"], "No single session matches 'missing'."),
+    (["--resume", "20261231", "now apply it to the rest"], "'20261231' is ambiguous."),
+    (["--fork", "--resume", "missing", "now apply it to the rest"], "No single session matches 'missing'."),
+    (["--fork", "--resume", "20261231"], "'20261231' is ambiguous."),
+])
+def test_interactive_resume_without_one_match_never_starts_a_new_session(args, error, monkeypatch, capsys):
+    for name in ("20261231-090000-aaaaaa", "20261231-090001-bbbbbb"):
+        (session.sessions_dir() / name).mkdir(parents=True)
+    before = set(session.sessions_dir().iterdir())
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    for target in ("freehand.cli.ask_trust", "freehand.session.create", "freehand.ui.Interactive"):
+        monkeypatch.setattr(target, lambda *a, **k: pytest.fail("went on after the failed --resume"))
+    assert cli.main(args) == 2
+    assert capsys.readouterr().err.strip() == error
+    assert set(session.sessions_dir().iterdir()) == before
+
+
+@pytest.mark.parametrize("flag, found", [("--resume", [{"path": Path("earlier")}]), ("-c", [])])
+def test_resume_without_an_id_can_still_start_a_new_session(flag, found, tmp_path, monkeypatch):
+    calls, opened = [], []
+
+    class Screen:
+        def __init__(self, d, cwd, **kwargs):
+            opened.append(d)
+
+        def run(self):
+            calls.append("run")
+            return 0
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(session, "for_cwd", lambda cwd: found)   # the picker opens only when there is one to pick
+    monkeypatch.setattr("freehand.ui.session_rows", lambda rows: rows)
+    monkeypatch.setattr(cli, "startup_select", lambda *a, **k: calls.append("picker"))   # returns None, as Esc does
+    monkeypatch.setattr(cli, "ask_trust", lambda cwd: calls.append("trust") or True)
+    monkeypatch.setattr("freehand.ui.Interactive", Screen)
+    assert cli.main([flag]) == 0
+    assert calls == (["picker"] if found else []) + ["trust", "run"]
+    assert [d.is_dir() for d in opened] == [True]   # made by session.create(), not the one offered in the picker
+
+
+@pytest.mark.parametrize("as_json", [True, False])
+def test_headless_busy_resume_is_a_startup_error(tmp_path, capsys, as_json):
+    from freehand.runtime.agent import Agent
+    session.save_setting("api_base", "http://127.0.0.1:1")
+    d = session.create(tmp_path, interactive=True)
+    with Agent(d)._session_lock():
+        args = ["--resume", d.name, "-p", "must not be sent"]
+        assert cli.main(args + (["--json"] if as_json else [])) == 2
+        assert not (d / "transcript.json").exists()
+    output = capsys.readouterr()
+    assert "already running" in output.err and "Traceback" not in output.err
+    if as_json:
+        start, end = map(json.loads, output.out.splitlines())
+        assert start["type"] == "session"
+        assert end["type"] == "result" and end["status"] == "error"
+        assert end["session"] == str(d) and "already running" in end["summary"]
+        assert end["error_code"] == "session_busy"
+    else:
+        assert output.out == ""
+
+
+def test_headless_interrupt_finishes_the_json_stream(tmp_path, monkeypatch, capsys):
+    from freehand.runtime.agent import Agent
+    srv = FakeResponses([[call("bash", 1, command="true")]])
+    try:
+        session.save_setting("api_base", srv.url)
+        monkeypatch.chdir(tmp_path)
+        observe = Agent.observe
+
+        def interrupt(self, kind, **data):
+            observe(self, kind, **data)
+            if kind == "tool_start":
+                raise KeyboardInterrupt
+
+        monkeypatch.setattr(Agent, "observe", interrupt)
+        assert cli.main(["-p", "run it", "--json"]) == 130
+    finally:
+        srv.close()
+    events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [e["type"] for e in events][-2:] == ["tool_start", "result"]
+    assert events[-1]["status"] == "interrupted" and events[-1]["summary"]
+    assert events[-1]["session"] == events[0]["path"]
+
+
+def test_headless_missing_api_base_finishes_with_a_typed_result(capsys):
+    assert cli.main(["--provider", "openai-chat", "--json", "-p", "task"]) == 2
+    assert json.loads(capsys.readouterr().out)["error_code"] == "invalid_request"
+
+
+def test_headless_login_hint_does_not_echo_custom_configuration(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    name = "EXAMPLE_UNCONFIGURED_NAME"
+    monkeypatch.delenv(name, raising=False)
+    assert cli.main(["--provider", "anthropic", "--api-key-env", name, "-p", "hi", "--json"]) == 2
+    out, err = capsys.readouterr()
+    assert name not in err and name not in out
+    assert "freehand login anthropic" in err
+    assert json.loads(out)["error_code"] == "credentials"

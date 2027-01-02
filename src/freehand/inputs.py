@@ -326,9 +326,14 @@ def find_images(text: str, cwd: Path, max_bytes: int = attachments.OUTPUT_MAX, *
     return images, problems
 
 
+class ClipboardError(Exception):
+    """The clipboard could not be read at all, which is not the same as holding no image."""
+
+
 def clipboard_image() -> bytes | None:
-    """The image on the clipboard as PNG bytes, or None. macOS reads it with osascript (PNG, or TIFF converted with
-    sips); Linux with wl-paste on Wayland or xclip on X11; Windows with PowerShell."""
+    """The image on the clipboard as PNG bytes, or None when it holds none. macOS reads it with osascript (PNG, or
+    TIFF converted with sips); Linux with wl-paste on Wayland or xclip on X11; Windows with PowerShell. Raises
+    ClipboardError when the reader is missing, fails to start or does not answer."""
     try:
         if sys.platform == "win32":
             with tempfile.TemporaryDirectory() as tmp:
@@ -362,15 +367,19 @@ def clipboard_image() -> bytes | None:
             types = subprocess.run(["wl-paste", "--list-types"], capture_output=True, text=True, timeout=5).stdout
             if "image/png" in types.split():
                 return subprocess.run(["wl-paste", "--type", "image/png"], capture_output=True, timeout=5).stdout or None
+            return None
         if shutil.which("xclip"):
             targets = subprocess.run(["xclip", "-selection", "clipboard", "-t", "TARGETS", "-o"], capture_output=True,
                                      text=True, timeout=5).stdout
             if "image/png" in targets.split():
                 return subprocess.run(["xclip", "-selection", "clipboard", "-t", "image/png", "-o"], capture_output=True,
                                       timeout=5).stdout or None
-    except (OSError, subprocess.SubprocessError):
-        return None
-    return None
+            return None
+    except subprocess.TimeoutExpired as exc:
+        raise ClipboardError(f"{Path(str(exc.cmd[0])).name} did not answer") from exc
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ClipboardError(str(exc) or type(exc).__name__) from exc
+    raise ClipboardError("install wl-clipboard (Wayland) or xclip (X11)")
 
 
 def image_path(text: str, cwd: Path) -> Path | None:
@@ -423,8 +432,19 @@ def stop_shell(proc: Any) -> None:
     import signal
     proc.stopped_by_person = True                 # Windows ends it with exit code 1, which says nothing: see stopped()
     osutil.kill_tree(proc, signal.SIGTERM)
+    deadline = time.monotonic() + 2
+    if not osutil.WINDOWS and proc.stdout is not None:
+        import select
+        # A child can outlive the shell and keep run_shell blocked in read1. Wait for hangup, not readable data,
+        # before reaping the group leader so its process group can still be stopped within the same grace period.
+        pipe = select.poll()
+        pipe.register(proc.stdout, select.POLLHUP)
+        if not pipe.poll(2000):
+            osutil.kill_tree(proc)
+            proc.wait()
+            return
     try:
-        proc.wait(2)
+        proc.wait(max(0, deadline - time.monotonic()))
     except (OSError, subprocess.TimeoutExpired):
         osutil.kill_tree(proc)
     proc.wait()

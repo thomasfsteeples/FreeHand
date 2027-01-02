@@ -36,7 +36,7 @@ from collections import deque
 from pathlib import Path
 from typing import Any
 
-from freehand import __version__
+from freehand import __version__, mcp_oauth
 from freehand.runtime import auth, osutil, pylaunch
 
 PROTOCOL = "2025-06-18"
@@ -57,6 +57,11 @@ _OPENER = urllib.request.build_opener(_NoRedirect)
 
 class McpError(Exception):
     """What went wrong with a server, in words for whoever ran the command."""
+
+    def __init__(self, message: str, status: int | None = None, challenge: str = "") -> None:
+        super().__init__(message)
+        self.status = status                         # the HTTP status, when that is what went wrong
+        self.challenge = challenge                   # a 401's WWW-Authenticate header
 
 
 class McpTimeout(McpError):
@@ -164,18 +169,46 @@ class Stdio:
 class Http:
     """A server at a URL: each message is a POST; its answer is one JSON message, or an event stream of them."""
 
-    def __init__(self, spec: dict[str, Any]) -> None:
+    def __init__(self, spec: dict[str, Any], name: str | None = None) -> None:
         self.url = str(spec["url"])
+        self.name, self.spec = name, spec
         value = str if spec.get("_literal") else expand
         self.headers = {str(k): value(v) for k, v in (spec.get("headers") or {}).items()}
+        # A header of the person's own wins; otherwise the token from `freehand mcp login` is used and renewed.
+        self.oauth = bool(name) and not any(k.lower() == "authorization" for k in self.headers)
+        self.sent: str | None = None                 # the OAuth token the last message went with
         self.session: str | None = None
         self.version: str | None = None
         self.inbox: deque[dict[str, Any]] = deque()
         self.timeout = TIMEOUT_S
 
     def send(self, message: dict[str, Any]) -> None:
+        try:
+            return self._post(message)
+        except McpError as exc:
+            if exc.status != 401 or not self.oauth:
+                raise
+            # No sign-in yet, or the token is refused: use another call's new token, renew it, or sign in (the
+            # browser opens, and the link is printed for a terminal without one). Then the message goes once more.
+            ask = bool(exc.challenge) and os.environ.get("FREEHAND_MCP_AUTOLOGIN") != "0"
+            try:
+                token = mcp_oauth.renew(str(self.name), self.url, self.spec, self.sent, exc.challenge,
+                                        lambda text: print(text, file=sys.stderr, flush=True), signin=ask)
+            except mcp_oauth.OAuthError as oauth_exc:
+                raise McpError(f"{exc}\nSigning in failed: {oauth_exc}", 401) from None
+            if token:
+                return self._post(message)
+            raise McpError(f"{exc}\nThe server asks for a sign-in; run `freehand mcp login {self.name}`.",
+                           401) from None
+
+    def _post(self, message: dict[str, Any]) -> None:
         headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
                    "User-Agent": f"freehand/{__version__}", **self.headers}
+        self.sent = None
+        if self.oauth:
+            self.sent = mcp_oauth.access_token(str(self.name), self.url, self.spec)
+            if self.sent:
+                headers["Authorization"] = f"Bearer {self.sent}"
         if self.session:
             headers["Mcp-Session-Id"] = self.session
         if self.version:
@@ -211,7 +244,8 @@ class Http:
                                "because the configured headers are for this address only. Check the complete "
                                "endpoint with the service provider before changing the server's url") from None
             detail = exc.read().decode("utf-8", "replace")[:500].strip()
-            raise McpError(f"the server answered HTTP {exc.code}" + (f": {detail}" if detail else "")) from None
+            raise McpError(f"the server answered HTTP {exc.code}" + (f": {detail}" if detail else ""),
+                           exc.code, mcp_oauth.bearer_challenge(exc.headers)) from None
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             raise McpError(f"could not reach {self.url} ({getattr(exc, 'reason', exc)})") from None
 
@@ -235,7 +269,7 @@ class Http:
 class Client:
     def __init__(self, name: str, spec: dict[str, Any], timeout: float = TIMEOUT_S) -> None:
         self.name, self.timeout, self.n = name, timeout, 0
-        self.transport: Any = Http(spec) if spec.get("url") else Stdio(spec)
+        self.transport: Any = Http(spec, name) if spec.get("url") else Stdio(spec)
         if isinstance(self.transport, Http):
             self.transport.timeout = timeout
 
@@ -296,11 +330,21 @@ class Client:
         return self.request("tools/call", {"name": tool, "arguments": arguments})
 
 
+def _server_folder(spec: dict[str, Any]) -> str:
+    """Where a persistent server runs: its own "cwd", else the repository this call is in, else the folder itself.
+    A server started as `... .` or with relative paths works on that folder, so two projects must not share it."""
+    if spec.get("cwd"):
+        return str(Path(spec["cwd"]).resolve())
+    from freehand import session
+    here = Path.cwd()
+    return str(session.git_root(here) or here.resolve())
+
+
 def _socket_path(name: str, spec: dict[str, Any]) -> Path:
-    """Stable Unix socket path for a persistent stdio server (changes when its command, args or env change)."""
+    """Stable Unix socket path for a persistent stdio server (changes with its command, args, env or folder)."""
     sig = hashlib.sha256(json.dumps({
         "command": spec.get("command"), "args": spec.get("args") or [],
-        "cwd": spec.get("cwd"), "env": {str(k): expand(v) for k, v in sorted((spec.get("env") or {}).items())},
+        "cwd": _server_folder(spec), "env": {str(k): expand(v) for k, v in sorted((spec.get("env") or {}).items())},
     }, sort_keys=True).encode("utf-8")).hexdigest()[:12]
     root = auth.home() / "mcp"
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -365,6 +409,8 @@ def serve_daemon(name: str, spec: dict[str, Any], idle_s: float = DAEMON_IDLE_S)
     """Keep one stdio MCP server alive behind a 0600 Unix domain socket until idle for *idle_s* seconds."""
     if not hasattr(socket, "AF_UNIX"):
         return 1
+    # The daemon starts in the caller's folder. Only the server changes directory, even for a relative cwd.
+    spec = {**spec, "cwd": _server_folder(spec)}
     sock_path = _socket_path(name, spec)
     # Held while serving, so that calls made at the same time do not each leave a server running.
     running = open(auth.home() / "mcp" / f"{sock_path.stem}.lock", "w")

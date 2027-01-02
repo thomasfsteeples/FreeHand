@@ -316,3 +316,21 @@ def test_cancelling_slow_discovery_does_not_delay_process_exit():
     except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as exc:
         pytest.fail(f"{type(exc).__name__}: reached {exc.stdout!r}; stderr {str(exc.stderr)[-1500:]!r}")
     assert "cancelled discovery and quit" in result.stdout
+
+
+def test_picker_standard_prices_keep_zero_separate_from_missing(isolated_home):
+    isolated_home.mkdir(parents=True, exist_ok=True)
+    rates = {"input": 2e-6, "cached_input": 0, "output": 1e-5}
+    (isolated_home / "models.json").write_text(json.dumps({"models": {"atlas": {"pricing": rates}}}))
+    prices = ui.standard_prices(["atlas", "unknown"])
+    assert prices == {"atlas": ["$2", "$0", "—", "$10"]}
+    assert "read $0" in ui.price_hint(prices["atlas"])
+    assert "write —" in ui.price_hint(prices["atlas"])
+
+
+def test_mythos_5_2_has_the_price_and_context_window_of_fable_5_2(isolated_home):
+    """Without a synced catalog: the Anthropic API serves claude-mythos-5-2, and the tables only knew Fable."""
+    assert (ui.standard_prices(["claude-mythos-5-2"])["claude-mythos-5-2"]
+            == ui.standard_prices(["claude-fable-5-2"])["claude-fable-5-2"] == ["$8", "$0.2", "$10", "$40"])
+    assert session.context_window("claude-mythos-5-2") == session.context_window("claude-fable-5-2") == 1000000
+

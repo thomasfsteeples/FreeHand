@@ -253,9 +253,16 @@ def overflow(exc: Any) -> bool:
     body = str(getattr(exc, "body", ""))
     if re.search(r"rate limit|too many requests|throttl", body, re.I):
         return False
-    return (getattr(exc, "status", None) == 413 or getattr(exc, "code", None) == "context_length_exceeded"
+    # HTTP 413 alone is a byte limit. Some services also use it for explicit prompt token limits.
+    return (getattr(exc, "code", None) == "context_length_exceeded"
             or bool(re.search(r"context[_ ](?:length|window).*(?:exceed|limit)|exceeds.*context (?:window|length)|"
                               r"maximum context|prompt (?:is )?too long|input token count.*exceeds|"
-                              r"maximum prompt length|exceeded model token limit|context window exceeds|"
-                              r"reduce the length of the messages|exceeds the available context size|"
-                              r"exceeded the model's context size", body, re.I)))
+                              r"maximum prompt length|prompt token limit exceeded|exceeded model token limit|"
+                              r"context window exceeds|reduce the length of the messages|"
+                              r"exceeds the available context size|exceeded the model's context size|"
+                              r"input is too long for requested model|prompt exceeds max length|"
+                              r"range of input length should be|prompt token count of \d+ exceeds the limit of \d+|"
+                              r"exceeds (?:the )?maximum allowed input length|"
+                              r"input (?:\([\d,]+ tokens\) )?is longer than the model'?s context length|"
+                              r"initial prompt is greater than the context length|"
+                              r"prompt has [\d,]+ tokens, but the configured context size is", body, re.I)))

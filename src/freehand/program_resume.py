@@ -1,3 +1,4 @@
+# not Bend: upstream Freehand implements the terminal protocol in Python.
 """OSC 7577 (Program Resume Protocol, rev 0.6) reporting for compatible terminals.
 
 Wire format:
@@ -25,13 +26,14 @@ OSC_PREFIX = "\x1b]7577;"
 OSC_ST = "\x1b\\"
 MAX_SEQUENCE_BYTES = 2048
 MAX_ARGV_ELEMENTS = 64
+_TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{22,64}")
 _UNC_PATH_RE = re.compile(r"^\\\\[^\\/]+\\[^\\/]+(?:\\.*)?$")
 
 
 def capture_token() -> str | None:
     """Capture and immediately remove OSC7577_TOKEN from os.environ so children cannot inherit it."""
     token = os.environ.pop(ENV_VAR, None)
-    return token if token else None
+    return token if token and _TOKEN_RE.fullmatch(token) else None
 
 
 def stream_is_tty(stream: Any) -> bool:
@@ -104,7 +106,7 @@ def sign(body: str, token: str) -> str:
 def format_report(argv: Sequence[str], token: str, *, pid: int | None = None, now: int | None = None,
                   cwd: str | None = None, windows: bool | None = None) -> str | None:
     """Format an authenticated OSC 7577 report, or return None if it violates spec syntax or limits."""
-    if not token:
+    if not token or not _TOKEN_RE.fullmatch(token):
         return None
     use_pid = os.getpid() if pid is None else int(pid)
     use_now = int(time.time()) if now is None else int(now)
@@ -119,10 +121,14 @@ def format_report(argv: Sequence[str], token: str, *, pid: int | None = None, no
         return None
     if cwd is not None and (not _is_absolute_path(cwd, windows=windows) or _has_control_char(cwd)):
         return None
-    encoded_argv = ",".join(_b64(arg) for arg in args)
-    body = f"pid={use_pid}:time={use_now}:argv={encoded_argv}"
-    if cwd is not None:
-        body += f":cwd={_b64(cwd)}"
+    try:
+        encoded_argv = ",".join(_b64(arg) for arg in args)
+        body = f"pid={use_pid}:time={use_now}:argv={encoded_argv}"
+        if cwd is not None:
+            body += f":cwd={_b64(cwd)}"
+    except UnicodeEncodeError:
+        # POSIX may expose undecodable bytes as surrogates. Never resume a lossy substitute path or argument.
+        return None
     seq = f"{OSC_PREFIX}{body}:mac={sign(body, token)}{OSC_ST}"
     if len(seq.encode("ascii")) > MAX_SEQUENCE_BYTES:
         return None
@@ -131,7 +137,7 @@ def format_report(argv: Sequence[str], token: str, *, pid: int | None = None, no
 
 def format_clear(token: str, *, pid: int | None = None, now: int | None = None) -> str | None:
     """Format an authenticated OSC 7577 `clear=1` report."""
-    if not token:
+    if not token or not _TOKEN_RE.fullmatch(token):
         return None
     use_pid = os.getpid() if pid is None else int(pid)
     use_now = int(time.time()) if now is None else int(now)
@@ -161,10 +167,10 @@ class ProgramResume:
     def active(self) -> bool:
         return bool(self._token and self._writer is not None)
 
-    def _write_locked(self, seq: str) -> None:
+    def _write_locked(self, seq: str) -> bool:
         writer = self._writer
         if writer is None:
-            return
+            return False
         try:
             if hasattr(writer, "write_raw"):
                 writer.write_raw(seq)
@@ -172,8 +178,10 @@ class ProgramResume:
             else:
                 writer.write(seq)
                 writer.flush()
-        except OSError:
-            pass
+        except (OSError, ValueError, RuntimeError):
+            # A closed PTY or a signal interrupting a buffered write must not end the conversation.
+            return False
+        return True
 
     def _clear_locked(self) -> bool:
         if not self._reported or not self._token:
@@ -181,10 +189,10 @@ class ProgramResume:
         seq = format_clear(self._token, pid=self._pid, now=self._clock())
         if seq is None:
             return False
-        self._write_locked(seq)
+        written = self._write_locked(seq)
         self._reported = False
         self._last_state = None
-        return True
+        return written
 
     def report(self, argv: Sequence[str], *, cwd: str | os.PathLike[str] | None = None, force: bool = False) -> bool:
         """Emit an OSC 7577 report; clear any earlier record if the new command cannot be represented."""
@@ -200,7 +208,9 @@ class ProgramResume:
                 # Per rev 0.6, clear any earlier record so the terminal does not resume a stale command.
                 self._clear_locked()
                 return False
-            self._write_locked(seq)
+            if not self._write_locked(seq):
+                self._clear_locked()
+                return False
             self._reported = True
             self._last_state = state
             return True
@@ -218,8 +228,7 @@ class ProgramResume:
             seq = format_report(argv, self._token, pid=self._pid, now=self._clock(), cwd=cwd_str)
             if seq is None:
                 return False
-            self._write_locked(seq)
-            return True
+            return self._write_locked(seq)
         finally:
             self._lock.release()
 

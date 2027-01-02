@@ -14,12 +14,13 @@ import subprocess
 import threading
 import time
 import uuid
+from functools import lru_cache
 from pathlib import Path
-from typing import Any, BinaryIO, Iterator
+from typing import Any, BinaryIO, Callable, Iterator
 
-from freehand import modelmetadata, safepath
+from freehand import modelmetadata, rewinds, safepath
 from freehand.runtime import auth, imagefiles, osutil, providers
-from freehand.runtime.agent import DEFAULT_CONFIG, base_model, supports_persistent
+from freehand.runtime.agent import DEFAULT_CONFIG, Agent, base_model, supports_persistent
 
 PROMPT = Path(__file__).resolve().parent / "prompt.md"
 DEFAULT_MODEL = "gpt-6.1-sol"
@@ -42,7 +43,7 @@ INTERACTIVE_NOTE = ("\nThis is an interactive session with a person. A reply wit
 USER_SETTINGS = ("model", "reasoning_effort", "api_base", "auth", "api_key_env", "bash_timeout_s", "request_extra",
                  "shell_environment_policy", "retry_budget_s", "request_max_retries", "stream_max_retries",
                  "unbounded_connection_retries", "stream_idle_timeout_ms", "compaction", "progress_updates",
-                 "next_question", "send_reasoning", "image_max_bytes",
+                 "request_user_input", "next_question", "send_reasoning", "image_max_bytes",
                  "context_window", "max_output_tokens", "model_options", "service_tier",
                  "cache_keepalive_s", "cache_keepalive_max")
 RETRY_BUDGET_S = None
@@ -122,6 +123,7 @@ CONTEXT_WINDOWS = {"gpt-6.2-astra": 1050000, "gpt-6.2-sol": 1050000, "gpt-6.1-te
                    "gpt-5.6-sol": 272000, "gpt-5.6-terra": 272000, "gpt-5.6-luna": 272000,
                    # Anthropic documented model context windows, 2026-11
                    "claude-fable-5-2": 1000000, "claude-fable-5-1": 1000000, "claude-fable-5": 1000000,
+                   "claude-mythos-5-2": 1000000,
                    "claude-opus-5-5": 1000000,
                    "claude-opus-5": 1000000, "claude-opus-4-8": 1000000, "claude-opus-4-7": 1000000,
                    "claude-opus-4-6": 1000000, "claude-sonnet-4-6": 1000000, "claude-sonnet-5-5": 1000000,
@@ -160,7 +162,7 @@ def read_settings() -> dict[str, Any]:
     that nothing goes on as if the settings were the defaults (and nothing writes over what is in the file)."""
     path = settings_path()
     try:
-        text = path.read_text(encoding="utf-8")
+        text = osutil.read_text(path)
     except FileNotFoundError:
         return {}
     except (OSError, UnicodeDecodeError) as exc:
@@ -190,6 +192,26 @@ def load_settings() -> dict[str, Any]:
         return {}
 
 
+CONVERSATION_DEFAULTS = {"progress_updates": True, "request_user_input": True, "next_question": False}
+
+
+def apply_conversation_settings(agent: Agent) -> bool:
+    """Overlay preferences between interactive turns without rewriting any session's config.json."""
+    try:
+        settings = read_settings()
+    except SettingsError:
+        return False  # Keep the last good choices while the user repairs the file.
+    changes = {}
+    for key, default in CONVERSATION_DEFAULTS.items():
+        value = settings.get(key, default)
+        if type(value) is bool and agent.cfg.get(key) is not value:
+            changes[key] = value
+    agent.cfg.update(changes)
+    if "progress_updates" in changes or "request_user_input" in changes:
+        agent.load_prompt()
+    return bool(changes)
+
+
 def gateway() -> dict[str, Any] | None:
     """The "gateway" setting: one service that serves GPT through the Responses API and Claude through the Messages
     API with one key (such as LiteLLM), e.g. {"api_base": "http://127.0.0.1:4000/v1", "api_key_env": "..."}.
@@ -198,19 +220,49 @@ def gateway() -> dict[str, Any] | None:
     return gw if isinstance(gw, dict) and gw.get("api_base") else None
 
 
+def validate_model_providers(rules: Any) -> None:
+    if not isinstance(rules, dict) or not all(
+        isinstance(pattern, str) and 0 < len(pattern) <= 1000 and pattern.strip() == pattern
+        and "*" not in pattern[:-1] and provider in (providers.RESPONSES, providers.CHAT, providers.ANTHROPIC)
+        for pattern, provider in rules.items()
+    ):
+        raise SettingsError("gateway.model_providers must map model IDs or prefixes ending in * to "
+                            "openai-responses, openai-chat or anthropic.")
+
+
+# A gateway can prefix a model with a deployment name. Match whole family names, including versions like Qwen3.
+_GATEWAY_CHAT_FAMILY = re.compile(
+    r"(?:^|[-._])(?:deepseek|kimi|moonshot|qwen|qwq|glm|chatglm|minimax|grok|gpt-oss|llama|gemma|phi|"
+    r"mistral|mixtral|codestral|devstral|ministral|pixtral)(?=$|[-._:]|[0-9])", re.I)
+
+
+def gateway_provider(model: str, gw: dict[str, Any]) -> str:
+    """Match the picker ID before account pinning. JSON key order must not decide between overlapping prefixes."""
+    rules = gw.get("model_providers", {})
+    validate_model_providers(rules)
+    if model in rules:
+        return rules[model]
+    prefixes = (key for key in rules if key.endswith("*") and model.startswith(key[:-1]))
+    match = max(prefixes, key=len, default=None)
+    if match is not None:
+        return rules[match]
+    # Keep the original Claude and Gemini routes. For other families ignore the namespace and pinned account.
+    if "claude-" in model.lower():
+        return providers.ANTHROPIC
+    slug = model.split("@", 1)[0].rsplit("/", 1)[-1]
+    if "gemini-" in model.lower() or _GATEWAY_CHAT_FAMILY.search(slug):
+        return providers.CHAT
+    return providers.RESPONSES
+
+
 def gateway_route(model: str, gw: dict[str, Any]) -> dict[str, Any]:
-    """Provider settings for *model* through the gateway: Claude models (a name containing "claude-") take the
-    Messages API at the base without /v1 (the SDK adds it), or at gw["anthropic_api_base"]; Gemini models (a name
-    containing "gemini-") Chat Completions at the base, since some gateways serve them only there; the rest the
-    Responses API. gw["accounts"] (prefix -> account) goes along: the runtime pins those models to that account."""
+    """Keep the gateway key and account pins across protocols. The Anthropic SDK adds /v1 itself."""
+    provider = gateway_provider(model, gw)
     base = str(gw["api_base"]).rstrip("/")
-    route = {"api_key_env": gw.get("api_key_env"), "auth": "api_key", "accounts": gw.get("accounts")}
-    if "claude-" in model:
-        return {"provider": providers.ANTHROPIC, **route,
-                "api_base": gw.get("anthropic_api_base") or (base[:-3] if base.endswith("/v1") else base)}
-    if "gemini-" in model:
-        return {"provider": providers.CHAT, "api_base": base, **route}
-    return {"provider": providers.RESPONSES, "api_base": base, **route}
+    if provider == providers.ANTHROPIC:
+        base = gw.get("anthropic_api_base") or base.removesuffix("/v1")
+    return {"provider": provider, "api_base": base, "api_key_env": gw.get("api_key_env"),
+            "auth": "api_key", "accounts": gw.get("accounts")}
 
 
 @contextlib.contextmanager
@@ -249,11 +301,18 @@ def sync_connection(data: dict[str, Any]) -> None:
         profiles[cid]["config"] = {k: data[k] for k in CONNECTION_SETTINGS if k in data}
 
 
-def model_efforts(config: dict[str, Any], model: str | None = None) -> list[str]:
+def synced_efforts() -> dict[str, dict[str, str]]:
+    """The levels a catalog sync stored, validated once per version of the catalog."""
+    return models_cache().get("efforts", {})
+
+
+def model_efforts(config: dict[str, Any], model: str | None = None, *,
+                  synced: dict[str, dict[str, str]] | None = None) -> list[str]:
     """The reasoning efforts to offer for *model* (default: the config's) at the config's service: those the service
-    publishes, [] when it cannot be set, and every level but "none" when nothing is known (a gateway, say)."""
+    publishes, [] when it cannot be set, and every level but "none" when nothing is known (a gateway, say).
+    *synced* is synced_efforts() read beforehand."""
     name = str(model if model is not None else config.get("model") or "")
-    cached = modelmetadata.clean_efforts(models_cache().get("efforts"))
+    cached = synced_efforts() if synced is None else synced
     found = modelmetadata.efforts([cached, modelmetadata.bundled_efforts()], config.get("api_base"), name)
     levels = list(modelmetadata.DEFAULT_EFFORTS) if found is None else found
     if supports_persistent({**config, "model": name}):
@@ -334,6 +393,75 @@ def additional_directories(project: Path, settings: dict[str, Any] | None = None
     return list(dict.fromkeys(Path(p) for p in paths if isinstance(p, str) and Path(p).is_absolute()))
 
 
+def local_path(raw: str) -> Path:
+    """Expand only the current user's home, without looking up other accounts."""
+    if not raw.startswith("~"):
+        return Path(raw)
+    if raw != "~" and not raw.startswith(("~/", "~" + os.sep)):
+        raise ValueError("Use ~ for only your own home directory, or give an explicit path.")
+    return Path(str(Path.home()) + raw[1:])
+
+
+def additional_folder_entries(project: Path, settings: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    """Additional folders and their separate, default-off permission to open files in conversations."""
+    settings = load_settings() if settings is None else settings
+    saved = settings.get("additional_directories")
+    paths = saved.get(str(project.resolve())) if isinstance(saved, dict) else None
+    allowed = settings.get("additional_directory_file_access")
+    # Malformed configuration never becomes a grant. Other projects' bad entries do not erase this project's list.
+    allowed = allowed.get(str(project.resolve())) if isinstance(allowed, dict) else None
+    if not isinstance(paths, list) or (allowed is not None and not isinstance(allowed, dict)):
+        return []
+    entries = []
+    for raw in paths:
+        if not isinstance(raw, str) or not Path(raw).is_absolute():
+            return []
+        path = Path(raw)
+        grant = allowed.get(raw) if isinstance(allowed, dict) else None
+        # One malformed grant invalidates the list rather than being ignored beside valid-looking entries.
+        if grant is not None and type(grant) is not bool:
+            return []
+        entries.append({"path": str(path), "file_access": grant is True})
+    return entries
+
+
+def file_access_directories(project: Path) -> list[Path]:
+    """Only folders explicitly marked Allow file access; their saved paths are never resolved again."""
+    return [Path(entry["path"]) for entry in additional_folder_entries(project)
+            if entry["file_access"]]
+
+
+def set_additional_directory_access(project: Path, raw: str, enabled: bool) -> list[dict[str, Any]]:
+    """Toggle file access without adding a folder for completion or letting a model change the setting."""
+    if type(enabled) is not bool or not isinstance(raw, str):
+        raise ValueError("Choose an additional folder.")
+    with _settings_lock():
+        data = read_settings()
+        entries = additional_folder_entries(project, data)
+        matches = [entry for entry in entries if entry["path"] == raw]
+        if len(matches) != 1:
+            raise ValueError("Choose one of this project's additional folders.")
+        saved = data.get("additional_directory_file_access")
+        saved = dict(saved) if isinstance(saved, dict) else {}
+        allowed = saved.get(str(project.resolve()))
+        allowed = dict(allowed) if isinstance(allowed, dict) else {}
+        if enabled:
+            allowed[raw] = True
+        else:
+            allowed.pop(raw, None)
+        key = str(project.resolve())
+        if allowed:
+            saved[key] = allowed
+        else:
+            saved.pop(key, None)
+        if saved:
+            data["additional_directory_file_access"] = saved
+        else:
+            data.pop("additional_directory_file_access", None)
+        write_settings(data)
+    return additional_folder_entries(project)
+
+
 def set_additional_directory(project: Path, cwd: Path, raw: str, *, remove: bool = False) -> list[Path]:
     """Change the person's file picker without loading configuration from the added folder."""
     raw = raw.strip()
@@ -342,7 +470,7 @@ def set_additional_directory(project: Path, cwd: Path, raw: str, *, remove: bool
     if not raw:
         raise ValueError("Which folder?")
     try:
-        path = Path(os.path.abspath(cwd / Path(raw).expanduser()))
+        path = Path(os.path.abspath(cwd / local_path(raw)))
     except (OSError, RuntimeError, ValueError) as exc:
         raise ValueError(f"Cannot resolve {raw}: {exc}") from None
     try:
@@ -360,11 +488,13 @@ def set_additional_directory(project: Path, cwd: Path, raw: str, *, remove: bool
         saved = data.get("additional_directories")
         saved = dict(saved) if isinstance(saved, dict) else {}
         paths = additional_directories(project, data)
+        removed = None
         if remove:
             # A saved folder may now be a link to another entry. Prefer the exact saved path.
             entry = path if path in paths else target
             if entry in paths:
                 paths.remove(entry)
+                removed = str(entry)
         elif target not in paths:
             paths.append(target)
         key = str(project.resolve())
@@ -373,8 +503,89 @@ def set_additional_directory(project: Path, cwd: Path, raw: str, *, remove: bool
         else:
             saved.pop(key, None)
         data["additional_directories"] = saved
+        if removed is not None:
+            # Removing the completion entry also revokes its independent file permission.
+            grants = data.get("additional_directory_file_access")
+            grants = dict(grants) if isinstance(grants, dict) else {}
+            allowed = grants.get(key)
+            allowed = dict(allowed) if isinstance(allowed, dict) else {}
+            allowed.pop(removed, None)
+            if allowed:
+                grants[key] = allowed
+            else:
+                grants.pop(key, None)
+            if grants:
+                data["additional_directory_file_access"] = grants
+            else:
+                data.pop("additional_directory_file_access", None)
         write_settings(data)
     return paths
+
+
+def saved_session_file_access(d: Path) -> list[Path]:
+    """No project has no shared settings scope, so its person may grant folders to this session alone."""
+    try:
+        data = json.loads((d / "session.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    roots = data.get("file_access_directories") if isinstance(data, dict) else None
+    if not isinstance(roots, list) or any(not isinstance(root, str) or not Path(root).is_absolute()
+                                         for root in roots):
+        return []
+    return [Path(root) for root in roots]
+
+
+def set_session_file_access(d: Path, raw: str, enabled: bool) -> list[Path]:
+    """Change only the human-facing No project fallback; never infer a grant from a reply link."""
+    if type(enabled) is not bool or not isinstance(raw, str) or not raw.strip() or any(ord(c) < 32 for c in raw):
+        raise ValueError("Choose a folder to allow.")
+    try:
+        path = local_path(raw)
+        if not path.is_absolute():
+            raise ValueError("Choose an absolute folder path.")
+        # Normalize without resolving on revoke, so a replaced symlink cannot hide the saved canonical path.
+        root = Path(os.path.abspath(path)) if not enabled else path.resolve()
+        if enabled and not root.is_dir():
+            raise ValueError("Choose an existing folder.")
+    except (OSError, RuntimeError, ValueError):
+        raise ValueError("Choose an existing absolute folder.") from None
+    try:
+        data = json.loads((d / "session.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raise ValueError("This conversation's settings could not be read.") from None
+    if not isinstance(data, dict) or "project" not in data or data.get("project") is not None:
+        raise ValueError("Open a project to manage shared folder access.")
+    roots = saved_session_file_access(d)
+    if enabled and root not in roots:
+        roots.append(root)
+    elif not enabled:
+        roots = [saved for saved in roots if saved != root]
+    if roots:
+        data["file_access_directories"] = [str(path) for path in roots]
+    else:
+        data.pop("file_access_directories", None)
+    _atomic_write_json(d / "session.json", data)
+    return roots
+
+
+def file_access_directories_for_session(d: Path) -> list[Path]:
+    """Project grants come from current settings; only No project sessions use their local fallback."""
+    try:
+        data = json.loads((d / "session.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(data, dict):
+        return []
+    if "project" in data and data["project"] is None:
+        return saved_session_file_access(d)
+    # A missing project key denotes a legacy project session, not the explicit No project mode.
+    project = project_path(data)
+    if not isinstance(project, str) or not project:
+        return []
+    try:
+        return file_access_directories(Path(project))
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return []
 
 
 def file_search_roots(cwd: Path, project: Path | None) -> list[Path]:
@@ -493,23 +704,47 @@ def credentials_problem(cfg: dict[str, Any]) -> str | None:
         return None                         # (only OpenAI's own address gets the sign-in: agent.plan_signs)
     if mode in ("auto", "api_key") and providers.api_key(env):
         return None
+    # A custom setting is user input, not necessarily a variable name. Show only the documented defaults.
     if name == providers.ANTHROPIC:
-        return (f"No Anthropic API key. Save one with `freehand login anthropic`, or set {env}.\n"
+        hint = "ANTHROPIC_API_KEY" if env == "ANTHROPIC_API_KEY" else "the configured key variable"
+        return (f"No Anthropic API key. Save one with `freehand login anthropic`, or set {hint}.\n"
                 "(Claude subscriptions cannot be used; Claude models need an API key.)")
     if mode == "chatgpt":
         return "Not signed in with ChatGPT. Run `freehand login`."
+    hint = "OPENAI_API_KEY" if env == "OPENAI_API_KEY" else "the configured key variable"
     return ("Not signed in. One of these sets Freehand up:\n"
             "  freehand login             sign in with ChatGPT (uses your Plus or Pro plan)\n"
-            f"  freehand login openai      save an OpenAI API key (or set {env})\n"
+            f"  freehand login openai      save an OpenAI API key (or set {hint})\n"
             "  freehand login anthropic   save an Anthropic API key and use Claude models")
 
 
-def models_cache() -> dict[str, Any]:
+def _read_models(path: Path) -> dict[str, Any]:
     try:
-        data = json.loads(osutil.read_text((auth.home() / "models.json")))
+        data = json.loads(osutil.read_text(path))
         return data if isinstance(data, dict) else {}
     except (FileNotFoundError, ValueError):
         return {}
+
+
+_models_lock = threading.Lock()
+
+
+@lru_cache(maxsize=1)
+def _models_at(path: Path, stamp: tuple[int, ...]) -> dict[str, Any]:
+    data = _read_models(path)
+    if "efforts" in data:
+        data["efforts"] = modelmetadata.clean_efforts(data["efforts"])
+    return data
+
+
+def models_cache() -> dict[str, Any]:
+    """Read-only snapshot. Writers read their own copy under the settings lock, never editing this one."""
+    path = auth.home() / "models.json"
+    # Creation, history and the live greeting all need the same multi-megabyte catalog. Serialize cache
+    # misses too: a sidebar refresh can be reading it at the same time as a new conversation.
+    with _models_lock:
+        stamp = _stamp(path)
+        return _models_at(path, stamp) if stamp is not None else {}
 
 
 def refresh_models(token: str, api_base: str, provider: str = providers.RESPONSES,
@@ -529,7 +764,7 @@ def refresh_models(token: str, api_base: str, provider: str = providers.RESPONSE
             for m in data.get("data") or [] if isinstance(m, dict)
         ]
     with _settings_lock():
-        previous = models_cache()
+        previous = _read_models(auth.home() / "models.json")
         known = previous.get("models") or {}               # one cache for every provider: keep the others' entries
         for m in models:
             if not m.get("slug"):
@@ -611,7 +846,7 @@ def sync_catalog(url: str | None = None, timeout: float = 15.0) -> int:
     if not updates:
         return 0
     with _settings_lock():
-        cache = models_cache()
+        cache = _read_models(auth.home() / "models.json")
         known = cache.get("models") if isinstance(cache.get("models"), dict) else {}
         for slug, entry in updates.items():
             prev = known.get(slug) if isinstance(known.get(slug), dict) else {}
@@ -693,9 +928,11 @@ def model_metadata(model: str, *, cache: dict[str, Any] | None = None) -> dict[s
     return modelmetadata.clean(metadata)
 
 
-def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None = None) -> dict[str, Any]:
+def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None = None,
+               settings: dict[str, Any] | None = None) -> dict[str, Any]:
     """The config.json a session started in *cwd* now would get: the settings, the gateway's route, the overrides."""
-    settings = load_settings()
+    if settings is None:
+        settings = load_settings()
     gw = settings.get("gateway")
     gw = gw if isinstance(gw, dict) and gw.get("api_base") else None
     if (overrides or {}).get("provider"):
@@ -728,7 +965,8 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
     model = str((overrides or {}).get("model") or config.get("model") or "")
     config.update(model_changes(config, model))
     config.update(overrides or {})
-    config.setdefault("context_window", context_window(str(config["model"])) if config.get("model") else None)
+    if "context_window" not in config:              # setdefault would read the model catalogue to offer a value
+        config["context_window"] = context_window(str(config["model"])) if config.get("model") else None
     if config.get("reasoning_effort") != "persistent":
         config["reasoning_effort"] = fit_effort(config.get("reasoning_effort"), model_efforts(config))
     # Last, once the address is settled: the provider's own key only goes to the provider's own address.
@@ -737,7 +975,8 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
 
 
 def create(cwd: Path | None, *, interactive: bool, overrides: dict[str, Any] | None = None,
-           project: bool = True, worktree: dict[str, Any] | None = None, web: bool = False) -> Path:
+           project: bool = True, worktree: dict[str, Any] | None = None, web: bool = False,
+           config: dict[str, Any] | None = None) -> Path:
     sid = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
     d = sessions_dir() / sid
     d.mkdir(parents=True)
@@ -749,7 +988,10 @@ def create(cwd: Path | None, *, interactive: bool, overrides: dict[str, Any] | N
     prompt = PROMPT.read_text(encoding="utf-8")
     prompt += DISPLAY_NOTE if web else ""
     (d / "prompt.md").write_text(prompt + (INTERACTIVE_NOTE if interactive else ""), encoding="utf-8", newline="\n")
-    config = new_config(cwd, interactive=interactive, overrides=overrides)
+    if config is None:
+        config = new_config(cwd, interactive=interactive, overrides=overrides)
+    else:
+        config = dict(config, workdir=str(cwd))  # the worktree or scratch folder now exists
     # Decided once, when the session starts: a folder the person has not said they trust keeps its AGENTS.md and
     # project skills out of the context, wherever the session was started from.
     # a worktree of a project (its own branch and folder) is trusted as the project's main folder is
@@ -772,13 +1014,20 @@ def project_path(info: dict[str, Any]) -> str | None:
     return info.get("project", info.get("cwd"))
 
 
-def info(d: Path) -> dict[str, Any]:
+def _header(d: Path) -> dict[str, Any]:
     try:
         data = json.loads(osutil.read_text((d / "session.json")))
     except (FileNotFoundError, ValueError):
         return {}
-    if not isinstance(data, dict):
-        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def info(d: Path, *, include: Callable[[dict[str, Any]], bool] | None = None) -> dict[str, Any]:
+    data = _header(d)
+    return _details(d, data) if data and (not include or include(data)) else {}
+
+
+def _details(d: Path, data: dict[str, Any]) -> dict[str, Any]:
     try:
         meta = json.loads(osutil.read_text((d / ".state" / "meta.json")))
     except (FileNotFoundError, ValueError):
@@ -852,9 +1101,78 @@ def all_sessions() -> list[dict[str, Any]]:
                   reverse=True)
 
 
-def find(prefix: str) -> Path | None:
+def _stamp(path: Path) -> tuple[int, int, int, int] | None:
+    try:
+        st = path.stat()
+    except FileNotFoundError:
+        return None
+    # A rename can replace a file even within one tick of the filesystem clock.
+    return st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+class _SidebarEntry:
+    def __init__(self, d: Path, stamp: tuple[int, ...]) -> None:
+        self.stamp = stamp
+        self.header = _header(d)
+        self.files: tuple[Any, ...] = ()
+        self.summary: dict[str, Any] = {}
+
+    def read(self, d: Path) -> dict[str, Any]:
+        files = (_stamp(d / ".state" / "meta.json"), _stamp(d / "messages.json"),
+                 None if self.header.get("title") else _stamp(d / "transcript.json"))
+        if files != self.files:
+            summary = _details(d, self.header.copy())
+            # Activity needs progress from other windows, but not the full run metadata.
+            meta = summary.pop("meta")
+            summary["progress"] = {k: meta[k] for k in ("status", "model_calls", "bash_calls") if k in meta}
+            self.summary, self.files = summary, files
+        return self.summary
+
+
+class SidebarIndex:
+    """Per server. Check files even on a hit: another window, the CLI or trash can change them outside the hub."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._entries: dict[Path, _SidebarEntry] = {}
+
+    def read(self, include: Callable[[dict[str, Any]], bool]) -> list[dict[str, Any]]:
+        root = sessions_dir()
+        found = []
+        with self._lock:              # share cold reads without holding the hub's controller lock
+            entries = {}
+            if not root.is_dir():
+                self._entries.clear()
+                return []
+            with os.scandir(root) as dirs:
+                paths = [Path(item.path) for item in dirs if item.is_dir()]
+            for d in paths:
+                stamp = _stamp(d / "session.json")
+                if not stamp:
+                    continue
+                entry = self._entries.get(d)
+                if not entry or entry.stamp != stamp:
+                    entry = _SidebarEntry(d, stamp)
+                entries[d] = entry
+                if not include(entry.header):
+                    continue
+                try:
+                    s = entry.read(d)
+                except FileNotFoundError:        # moved to trash during this scan
+                    continue
+                if s.get("turns") or s.get("has_messages"):
+                    found.append(s)
+            self._entries = entries
+        return found
+
+
+def matching_sessions(prefix: str) -> list[Path]:
     root = sessions_dir()
-    matches = [d for d in root.iterdir() if d.is_dir() and d.name.startswith(prefix)] if root.is_dir() else []
+    return [d for d in root.iterdir() if d.is_dir() and d.name.startswith(prefix)] if root.is_dir() else []
+
+
+def find(prefix: str) -> Path | None:
+    matches = matching_sessions(prefix)
     return matches[0] if len(matches) == 1 else None
 
 
@@ -897,6 +1215,7 @@ def fork(d: Path, items: list[dict[str, Any]] | None = None, messages: list[dict
             shutil.copytree(d / name, new / name)
     (new / "log").mkdir(exist_ok=True)
     copy_journal(d, new)
+    rewinds.copy(d, new)
     meta = {}
     try:
         meta = json.loads(osutil.read_text((d / ".state" / "meta.json")))
@@ -1158,10 +1477,11 @@ def project_key(cwd: Path) -> str:
     return str(git_root(cwd.resolve()) or cwd.resolve())
 
 
-def trust(cwd: Path) -> bool | None:
-    """True or False once the person has said whether they trust this folder (`projects` in config.json), else None."""
+def trust(cwd: Path, key: str | None = None) -> bool | None:
+    """True or False once the person has said whether they trust this folder (`projects` in config.json), else None.
+    `key` is project_key(cwd) from a caller that has it already: finding it starts a git process."""
     projects = load_settings().get("projects")
-    level = projects.get(project_key(cwd)) if isinstance(projects, dict) else None
+    level = projects.get(key or project_key(cwd)) if isinstance(projects, dict) else None
     # a value edited by hand into something else is asked about again, rather than stopping every session
     return {"trusted": True, "untrusted": False}.get(level) if isinstance(level, str) else None
 

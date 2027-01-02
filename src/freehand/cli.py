@@ -607,6 +607,13 @@ def ask_trust(cwd: Path) -> bool | None:
     return pick == 0
 
 
+def startup_error(problem: str, code: str, as_json: bool) -> int:
+    print(problem, file=sys.stderr)
+    if as_json:
+        print(json.dumps({"type": "result", "status": "error", "error_code": code, "summary": problem}), flush=True)
+    return 2
+
+
 def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = False, *, cont: bool = False,
               resume: str | None = None, fork: bool = False) -> int:
     """Headless: one task, activity on stderr, the model's final reply on stdout. With *cont* or *resume* the
@@ -618,14 +625,15 @@ def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = F
     if task.strip() == "-":
         task = sys.stdin.read()
     if not task.strip():
-        print("No task: give it after -p, or use `-p -` and write it to standard input.", file=sys.stderr)
-        return 2
+        return startup_error("No task: give it after -p, or use `-p -` and write it to standard input.",
+                             "empty_task", as_json)
     d: Path | None = None
     if resume:
-        d = session.find(resume)
-        if d is None:
-            print(f"No single session matches {resume!r} (see `freehand sessions --all`).", file=sys.stderr)
-            return 2
+        matches = session.matching_sessions(resume)
+        if len(matches) != 1:
+            return startup_error(f"No single session matches {resume!r} (see `freehand sessions --all`).",
+                                 "session_not_unique" if matches else "session_not_found", as_json)
+        d = matches[0]
     elif cont or resume is not None:
         found = session.for_cwd(cwd, interactive_only=False)
         if found:
@@ -658,10 +666,7 @@ def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = F
             from freehand.runtime import calltrace
             shutil.rmtree(d, ignore_errors=True)
             shutil.rmtree(calltrace.trace_dir(d), ignore_errors=True)
-            print(problem, file=sys.stderr)
-            if as_json:                              # a script reading the events still gets its result line
-                print(json.dumps({"type": "result", "status": "error", "summary": problem}), flush=True)
-            return 2
+            return startup_error(problem, "credentials", as_json)
         # a slash command that is a message (yours, a trusted project's, a skill, /init, /review) is sent as the
         # text it stands for, as the terminal sends it
         task = usercommands.expand(cwd, task.strip(), project=trusted, taken=ui.COMMANDS) or task.strip()
@@ -735,6 +740,8 @@ def run_interactive(cwd: Path, args: argparse.Namespace, overrides: dict[str, An
         return 2
     from freehand import session, ui
     d = pick_session(cwd, args.resume or None, args.cont) if (args.cont or args.resume is not None) else None
+    if d is None and args.resume:   # the UI would hide the error and send the first message to an empty session
+        return 2
     resumed = d is not None
     if d is not None and getattr(args, "fork", False):   # --fork: go on in a copy; the session picked stays as it was
         before = d.name
@@ -802,7 +809,7 @@ def cmd_sessions(args: argparse.Namespace) -> int:
         rows = [r for r in rows if r.get("cwd") == str(Path.cwd())]
     for r in rows[: args.limit]:
         m = r.get("meta") or {}
-        when = time.strftime("%Y-%m-%d %H:%M", time.localtime(r["updated"]))
+        when = time.strftime("%Y-%m-%d %H:%M", time.localtime(r["asked"]))
         where = f"  {r.get('cwd')}" if args.all else ""
         print(f"{r['id']}  {when}  {m.get('model_calls', 0):>4} calls  {m.get('input_tokens', 0) / 1e6:>6.2f}M in  "
               f"{(r.get('title') or '(untitled)')[:60]}{where}")
@@ -889,7 +896,7 @@ def cmd_mcp(args: argparse.Namespace) -> int:
     """The person's MCP servers: list, add, remove; and what the model runs from bash: tools, call."""
     import re
 
-    from freehand import mcp, session
+    from freehand import mcp, mcp_oauth, session
     settings = session.read_settings()
     raw = settings.get("mcp_servers") if isinstance(settings.get("mcp_servers"), dict) else {}
     known = mcp.servers(settings)
@@ -905,6 +912,8 @@ def cmd_mcp(args: argparse.Namespace) -> int:
         for name, spec in known.items():
             tag = " (persistent)" if spec.get("persistent") else ""
             label = "ACP session server" if "_acp_socket" in spec else mcp.describe(spec)
+            if spec.get("url") and mcp_oauth.entry(name, str(spec["url"])):
+                tag += " (signed in)"
             print(f"{name}  {label}{tag}")
         if not known:
             print("No MCP servers. Add one with `freehand mcp add NAME -- COMMAND [ARGS...]` or "
@@ -936,7 +945,11 @@ def cmd_mcp(args: argparse.Namespace) -> int:
             print(f"No MCP server is called {args.server!r}.", file=sys.stderr)
             return 1
         session.save_setting("mcp_servers", {k: v for k, v in raw.items() if k != args.server})
+        mcp_oauth.forget(args.server)
         print(f"Removed {args.server}.")
+        return 0
+    if action == "logout":
+        print(f"Signed out of {args.server}." if mcp_oauth.forget(args.server) else f"Not signed in to {args.server}.")
         return 0
     spec = known.get(args.server)
     if spec is None:
@@ -945,6 +958,23 @@ def cmd_mcp(args: argparse.Namespace) -> int:
         return 2
     if action == "_daemon":
         return mcp.serve_daemon(args.server, spec)
+    if action == "login":
+        if not spec.get("url") or "_acp_socket" in spec:
+            print(f"{args.server} is not reached over HTTP, so there is nothing to sign in to.", file=sys.stderr)
+            return 2
+        if any(str(k).lower() == "authorization" for k in spec.get("headers") or {}):
+            print(f"{args.server} has an Authorization header in config.json, which is used instead of a sign-in.",
+                  file=sys.stderr)
+            return 2
+        try:
+            done = mcp_oauth.login(args.server, spec, open_browser=not args.no_browser, port=args.port,
+                                   timeout=args.timeout)
+        except (mcp_oauth.OAuthError, mcp.McpError) as exc:
+            print(f"{args.server}: {exc}", file=sys.stderr)
+            return 1
+        left = ("; it is renewed by itself" if done["refreshable"] else "; sign in again when it stops working")
+        print(f"Signed in to {args.server}{left}.\n`freehand mcp tools {args.server}` checks that it answers.")
+        return 0
     try:
         if action == "call":
             text = sys.stdin.read() if args.arguments == "-" else args.arguments
@@ -1198,7 +1228,8 @@ def cmd_gc(args: argparse.Namespace) -> int:
                 continue
             if mtime < cutoff and any(out_dir.iterdir()):
                 remove(out_dir, f"sessions/{entry.name}/log/outputs")
-    # 4. Stale snapshot repos (workdir gone) + git gc --auto on active ones
+    # 4. Reconcile snapshot pins after the trash has been processed.
+    from freehand import snapshot_gc
     snaps = home / "snapshots"
     if snaps.is_dir() and not osutil.is_link(snaps):
         for repo in sorted(snaps.iterdir()):
@@ -1211,9 +1242,8 @@ def cmd_gc(args: argparse.Namespace) -> int:
                 if not target.exists() and repo.stat().st_mtime < cutoff:
                     remove(repo, f"snapshots/{repo.name} (missing workdir)")
                     continue
-            if not dry and shutil.which("git") and (repo / "HEAD").exists():
-                subprocess.run(["git", f"--git-dir={repo}", "gc", "--auto", "--quiet"],
-                               capture_output=True, timeout=60)
+            if shutil.which("git") and (repo / "HEAD").exists():
+                actions.extend(snapshot_gc.maintain(repo, dry=dry, remove=remove))
     # 5. Rotated web.log.*
     for old_log in sorted(home.glob("web.log.*")):
         remove(old_log, old_log.name)
@@ -1251,10 +1281,23 @@ def update_command(prefix: Path, package_file: Path) -> list[str] | None:
 
 def cmd_update(args: argparse.Namespace) -> int:
     if sys.platform == "win32" and getattr(sys, "frozen", False):
-        print("This CLI ships with Freehand Desktop. Check for updates in Desktop or rebuild your local Beta.")
+        print("This CLI ships with Freehand Desktop. Check for updates in Desktop, or rebuild a local build.")
         return 0
+    from freehand import managed, pip_updates
+    rollback = getattr(args, "rollback", False)
+    if managed.layout() is not None:
+        if managed.upgrade(rollback=rollback):
+            print("Freehand updated. Start a new session to use it.")
+            return 0
+        print("Update skipped or failed; the existing launcher was not replaced.", file=sys.stderr)
+        return 1
+    if rollback:
+        print("Rollback requires a managed install.sh installation.", file=sys.stderr)
+        return 1
     import freehand
     cmd = update_command(Path(sys.prefix), Path(freehand.__file__))
+    if pip_updates.location():
+        cmd = [sys.executable, "-m", "pip", "install", "--upgrade", DIST]
     if cmd is None:
         print(f"Freehand {__version__} runs from a source checkout at {Path(freehand.__file__).resolve().parents[2]}; "
               "update it with git pull.")
@@ -1405,6 +1448,12 @@ def main(argv: list[str] | None = None) -> int:
                    help="keep a stdio server running in the background across calls (idle timeout 5 min)")
     a.add_argument("argv", nargs="*", metavar="COMMAND", help="after `--`: the command that starts the server")
     m.add_parser("remove", help="remove a server").add_argument("server", metavar="NAME")
+    lg = m.add_parser("login", help="sign in to a server that asks for OAuth; the token is kept and renewed")
+    lg.add_argument("server", metavar="NAME")
+    lg.add_argument("--no-browser", action="store_true", help="print the sign-in link instead of opening a browser")
+    lg.add_argument("--port", type=int, default=0, help="local port for the browser to come back to (default: any)")
+    lg.add_argument("--timeout", type=float, default=300.0, help="seconds to wait for the sign-in (default 300)")
+    m.add_parser("logout", help="forget a server's sign-in").add_argument("server", metavar="NAME")
     d_mcp = m.add_parser("_daemon", help=argparse.SUPPRESS)
     d_mcp.add_argument("server", metavar="NAME")
     t = m.add_parser("tools", help="a server's tools; with a tool's name, its description and input schema")
@@ -1440,8 +1489,9 @@ def main(argv: list[str] | None = None) -> int:
                    help="clean trash and outputs older than this many days (default 30)")
     p.add_argument("--dry-run", action="store_true", help="show what would be removed without deleting anything")
     p.set_defaults(func=cmd_gc)
-    sub.add_parser("update", help="upgrade Freehand with the tool that installed it (uv, pipx or pip)").set_defaults(
-        func=cmd_update)
+    p = sub.add_parser("update", help="upgrade Freehand with the tool that installed it (uv, pipx or pip)")
+    p.add_argument("--rollback", action="store_true", help="restore the previous managed installation")
+    p.set_defaults(func=cmd_update)
     p = sub.add_parser("check", help="live check of a provider or sign-in with a tiny agent run")
     p.add_argument("service", nargs="?", choices=[*KEY_SERVICES], help="service preset (e.g. gemini, deepseek)")
     p.add_argument("--provider", default=argparse.SUPPRESS, choices=list(providers.PROVIDERS))
@@ -1454,6 +1504,7 @@ def main(argv: list[str] | None = None) -> int:
     rest, first = first_message(sys.argv[1:] if argv is None else list(argv), commands)
     args = parse(parser, rest)
     args.first = first
+    json_run = args.task is not None and args.json and not args.command
     if first is not None and args.task is not None:
         parser.error(f"give the task once: after -p, or as {first!r} without -p")
     from freehand import session
@@ -1461,14 +1512,12 @@ def main(argv: list[str] | None = None) -> int:
         if args.command != "web":  # The browser's recovery panel must open even with a broken config.
             session.read_settings()
     except session.SettingsError as exc:             # going on would mean the defaults, and writing over the file
-        print(exc, file=sys.stderr)
-        return 2
+        return startup_error(str(exc), "invalid_settings", json_run)
     if sys.platform == "win32":
         utf8_when_redirected()
         problem = windows_problem(args.command)
         if problem:
-            print(problem, file=sys.stderr)
-            return 2
+            return startup_error(problem, "environment", json_run)
     if args.command:
         return int(args.func(args))
     cwd = Path.cwd()
@@ -1476,17 +1525,17 @@ def main(argv: list[str] | None = None) -> int:
                                     ("provider", args.provider), ("api_base", args.api_base),
                                     ("api_key_env", args.api_key_env)) if v}
     if args.provider == "openai-chat" and not (args.api_base and args.session_model):
-        print("--provider openai-chat needs --api-base and --model (for example --api-base https://openrouter.ai/api/v1 "
-              "--model <model id> --api-key-env OPENROUTER_API_KEY).", file=sys.stderr)
-        return 2
+        return startup_error("--provider openai-chat needs --api-base and --model (for example --api-base "
+                             "https://openrouter.ai/api/v1 --model <model id> --api-key-env OPENROUTER_API_KEY).",
+                             "invalid_request", json_run)
     if args.session_effort and not (args.cont or args.resume is not None):
         probe = session.new_config(cwd, interactive=False,
                                    overrides={k: v for k, v in overrides.items() if k != "reasoning_effort"})
         offered = session.model_efforts(probe)
         if args.session_effort not in offered:
-            print(f"{probe.get('model')} takes the reasoning effort {', '.join(offered)}." if offered else
-                  f"The reasoning effort of {probe.get('model')} cannot be set.", file=sys.stderr)
-            return 2
+            problem = (f"{probe.get('model')} takes the reasoning effort {', '.join(offered)}." if offered else
+                       f"The reasoning effort of {probe.get('model')} cannot be set.")
+            return startup_error(problem, "invalid_request", json_run)
     if args.task is not None:
         return run_print(args.task, cwd, overrides, args.json, cont=args.cont, resume=args.resume, fork=args.fork)
     return run_interactive(cwd, args, overrides, resume_token=resume_token)
